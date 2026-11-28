@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install elan and Lean toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain
+        run: lean --version
+
+      - name: Build library, CLI, and test executable
+        run: lake build Toml toml-cli tomlTest
+
+      - name: Run unit and integration test suite
+        run: lake test
+
+      - name: Verify zero sorry, noncomputable, partial, unsafe, or custom axioms
+        run: |
+          ! grep -rnE '\b(sorry|noncomputable|partial|unsafe|axiom)\b' Toml.lean Toml/ Main.lean Test.lean
+          cat > /tmp/check_axioms.lean <<'EOF'
+          import Toml
+          import Toml.CLI
+          #print axioms Toml.parse
+          #print axioms Toml.parseBytes
+          #print axioms Toml.emit
+          #print axioms Toml.emitTable
+          #print axioms Toml.FrontMatter.split
+          #print axioms Toml.FrontMatter.parse
+          #print axioms Toml.FrontMatter.parseBytes
+          #print axioms Toml.Value.toTaggedJson
+          #print axioms Toml.Value.fromTaggedJson
+          #print axioms Toml.CLI.main
+          EOF
+          AXIOMS_OUT=$(lake lean /tmp/check_axioms.lean)
+          echo "$AXIOMS_OUT"
+          ! echo "$AXIOMS_OUT" | grep -E 'sorryAx|Lean\.ofReduceBool|Lean\.trustCompiler'
+          rm -f /tmp/check_axioms.lean
+
+      - name: Smoke-test toml-cli
+        run: |
+          printf 'name = "toml"\nversion = "0.1.0"\n' | .lake/build/bin/toml-cli decode
+          printf '{"name":{"type":"string","value":"toml"}}' | .lake/build/bin/toml-cli encode
+          printf '+++\ntitle = "Post"\n+++\nBody\n' | .lake/build/bin/toml-cli frontmatter
+          printf 'name = "toml"\ncount = 42\n' | .lake/build/bin/toml-cli json
+          printf 'name = "toml"\ncount = 42\n' | .lake/build/bin/toml-cli emit
+          printf 'name = "toml"\ncount = 42\n' | .lake/build/bin/toml-cli validate
