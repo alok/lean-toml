@@ -433,19 +433,15 @@ def testCli : TestM Unit := do
      fmJson.contains "\"type\":\"string\"")
 
 -- ---------------------------------------------------------------------------
--- 7. Parser-integrated end-to-end tests (auto-enabled once Toml.Parser lands)
+-- 7. End-to-end Parser-integrated tests (round-trips, IEEE-754, TOML 1.1, DoS)
 -- ---------------------------------------------------------------------------
-def isParserStubbed : Bool :=
-  match Toml.parse "a = 1" with
-  | .error e => e.message == "TOML parser not yet implemented"
-  | .ok _ => false
-
 def testParserIntegrated : TestM Unit := do
+  -- 7a. Full LakePackageSpec emit -> parseAs round-trip
   let pkg : LakePackageSpec := {
     name := "toml"
     version := "0.1.0"
     reservoir := true
-    keywords := #["toml", "parser"]
+    keywords := #["toml", "parser", "frontmatter"]
     libs := #[{ name := "Toml" }]
     readmeFile? := some "README.md"
   }
@@ -453,12 +449,110 @@ def testParserIntegrated : TestM Unit := do
     checkOk "parseAs LakePackageSpec" (Toml.parseAs (α := LakePackageSpec) text) fun decoded =>
       checkEq "LakePackageSpec full roundtrip" decoded pkg
 
-  let md := "+++\ntitle = \"Hello TOML\"\ndate = 2026-11-27\ntags = [\"lean4\", \"toml\"]\n+++\n# Body\n"
-  checkOk "FrontMatter.parseAs HugoPostMeta" (Toml.parseFrontMatterAs (α := HugoPostMeta) md) fun doc => do
+  -- 7b. Full HugoPostMeta +++ front matter parsing (BOM, CRLF, +1 error line shift)
+  let md := "\uFEFF+++\r\ntitle = \"Hello TOML λ\"\r\ndate = 2026-11-27\r\ntags = [\"lean4\", \"toml\"]\r\n+++\r\n# Body\r\nLine 2\r\n"
+  checkOk "FrontMatter.parseAs HugoPostMeta (BOM + CRLF)" (Toml.parseFrontMatterAs (α := HugoPostMeta) md) fun doc => do
     checkEq "Hugo FM hasFrontMatter" doc.hasFrontMatter true
-    checkEq "Hugo FM title" doc.data.title "Hello TOML"
-    checkEq "Hugo FM body" doc.body "# Body\n"
+    checkEq "Hugo FM title" doc.data.title "Hello TOML λ"
+    checkEq "Hugo FM date" doc.data.date { year := 2026, month := 11, day := 27 }
+    checkEq "Hugo FM tags" doc.data.tags #["lean4", "toml"]
+    checkEq "Hugo FM body verbatim CRLF" doc.body "# Body\r\nLine 2\r\n"
     checkEq "Hugo FM bodyStartLine" doc.bodyStartLine 6
+
+  -- Real parser error line inside +++ front matter is shifted +1 to match .md file
+  match Toml.parseFrontMatter "+++\ntitle = \"ok\"\nbad = [1, 2\n+++\nBody\n" with
+  | .ok _ => check "malformed FM should fail" false
+  | .error e =>
+    check "malformed FM error shifted >= line 3" (e.pos.line ≥ 3)
+
+  -- 7c. Full 10-type emit -> parse round-trip across all EmitOptions configs
+  let odt := (OffsetDateTime.parse? "1979-05-27T00:32:00.999999123-07:00").get!
+  let ldt := (LocalDateTime.parse? "1979-05-27T07:32:00.25").get!
+  let ld := (LocalDate.parse? "2024-02-29").get!
+  let lt := (LocalTime.parse? "07:32:00.005").get!
+  let richDoc := Value.mkTable [
+    ("str", .str ("quote\"slash\\nl\ntab\tctrl" ++ String.singleton (Char.ofNat 0x07) ++ "λ🚀")),
+    ("", .str "empty-key"),
+    ("a.b", .int 1),
+    ("neg_zero", .float FloatFmt.negZero),
+    ("pinf", .float FloatFmt.posInf),
+    ("ninf", .float FloatFmt.negInf),
+    ("nan_v", .float FloatFmt.nan),
+    ("subnormal", .float (Float.ofBits 1)),
+    ("max_f64", .float 1.7976931348623157e+308),
+    ("i64_min", .int (-9223372036854775808)),
+    ("i64_max", .int 9223372036854775807),
+    ("flag", .bool true),
+    ("odt", .offsetDateTime odt),
+    ("ldt", .localDateTime ldt),
+    ("ld", .localDate ld),
+    ("lt", .localTime lt),
+    ("empty_tbl", Value.emptyTable),
+    ("empty_arr", .array #[]),
+    ("nested", Value.mkTable [("x", .int 10), ("sub", Value.mkTable [("y", .str "ok")])]),
+    ("items", .array #[
+      Value.mkTable [("id", .int 1), ("meta", Value.mkTable [("k", .str "v")])],
+      Value.emptyTable
+    ])
+  ]
+  for opts in ([{}, { sortKeys := true }, { inlineSimpleTables := true }, { indent := 2, sortKeys := true, inlineSimpleTables := true }] : List EmitOptions) do
+    checkOk s!"roundtrip emit ({reprStr opts})" (Toml.emit richDoc opts) fun text =>
+      checkOk s!"roundtrip parse ({reprStr opts})" (Toml.parse text) fun reparsed => do
+        checkEq s!"roundtrip Value eq ({reprStr opts})" reparsed richDoc
+        check s!"roundtrip -0.0 sign bit ({reprStr opts})"
+          (match reparsed.get? "neg_zero" |>.bind (·.asFloat?) with | some f => FloatFmt.isNegZero f | none => false)
+        check s!"roundtrip 5e-324 exact bits ({reprStr opts})"
+          (match reparsed.get? "subnormal" |>.bind (·.asFloat?) with | some f => f.toBits == 1 | none => false)
+
+  -- 7d. Int64 range enforcement (default strict vs checkInt64Range := false)
+  checkErr "Int64 overflow rejected by default" (Toml.parse "x = 9223372036854775808") (some .range)
+  checkErr "Int64 underflow rejected by default" (Toml.parse "x = -9223372036854775809") (some .range)
+  checkOk "Int64 overflow accepted when checkInt64Range=false"
+    (Toml.parse "x = 9223372036854775808" { checkInt64Range := false }) fun v =>
+      checkEq "arbitrary Int parsed" (v.get? "x") (some (.int 9223372036854775808))
+
+  -- 7e. Strict TOML 1.0.0 rejection of TOML 1.1.0 features
+  checkErr "reject TOML 1.1 \\e escape" (Toml.parse "a = \"\\e\"") (some .syntax)
+  checkErr "reject TOML 1.1 \\xNN escape" (Toml.parse "a = \"\\x41\"") (some .syntax)
+  checkErr "reject TOML 1.1 multiline inline table" (Toml.parse "a = {\nb = 1\n}") (some .syntax)
+  checkErr "reject TOML 1.1 inline table trailing comma" (Toml.parse "a = { b = 1, }") (some .syntax)
+  checkErr "reject TOML 1.1 secondless time" (Toml.parse "t = 07:32") (some .syntax)
+
+  -- 7f. Table provenance & redefinition rules
+  checkErr "reject duplicate [a] table header" (Toml.parse "[a]\nx = 1\n[a]\ny = 2\n") (some .redefinition)
+  checkErr "reject extending inline table" (Toml.parse "a = { b = 1 }\na.c = 2\n") (some .redefinition)
+  checkErr "reject [a] after dotted a.b" (Toml.parse "a.b = 1\n[a]\nc = 2\n") (some .redefinition)
+  checkErr "reject [[a]] on static array" (Toml.parse "a = []\n[[a]]\nb = 1\n") (some .redefinition)
+  checkOk "allow [a] super-table after [a.b]" (Toml.parse "[a.b]\nx = 1\n[a]\ny = 2\n") fun v => do
+    checkEq "super-table a.y" (v.getPath? ["a", "y"]) (some (.int 2))
+    checkEq "sub-table a.b.x" (v.getPath? ["a", "b", "x"]) (some (.int 1))
+
+  -- 7g. UTF-8 / BOM / bare-CR enforcement
+  checkErr "parseBytes rejects invalid UTF-8" (Toml.parseBytes (ByteArray.mk #[0xFF, 0xFE])) (some .utf8)
+  let bomToml := ByteArray.mk #[0xEF, 0xBB, 0xBF] ++ "a = 1\n".toUTF8
+  checkErr "parseBytes rejects UTF-8 BOM by default" (Toml.parseBytes bomToml) (some .syntax)
+  checkOk "parseBytes accepts UTF-8 BOM with allowUtf8Bom=true"
+    (Toml.parseBytes bomToml { allowUtf8Bom := true }) fun v =>
+      checkEq "BOM parsed a" (v.get? "a") (some (.int 1))
+  checkErr "reject bare CR" (Toml.parse "a = 1\rb = 2\n") (some .syntax)
+
+  -- 7h. DoS limits: 500-deep arrays / inline tables / dotted keys & 200k-digit BigNat
+  let deepArr := "a = " ++ String.ofList (List.replicate 500 '[') ++ "1" ++ String.ofList (List.replicate 500 ']')
+  checkErr "500-deep array blocked by default limits" (Toml.parse deepArr) (some .limit)
+  checkOk "500-deep array accepted under permissive limits"
+    (Toml.parse deepArr { limits := ParseLimits.permissive }) fun _ =>
+      check "500-deep array permissive ok" true
+
+  let deepTbl := "a = " ++ String.intercalate "" (List.replicate 500 "{k=") ++ "1" ++ String.ofList (List.replicate 500 '}')
+  checkErr "500-deep inline table blocked by default limits" (Toml.parse deepTbl) (some .limit)
+
+  let deepDot := String.intercalate "." (List.replicate 500 "a") ++ " = 1\n"
+  checkErr "500-deep dotted key blocked by default limits" (Toml.parse deepDot) (some .limit)
+
+  let digits200k := String.ofList (List.replicate 200_000 '9')
+  checkErr "200k-digit int rejected safely without OOM" (Toml.parse ("n = " ++ digits200k)) (some .range)
+  checkOk "200k-digit float overflows cleanly to +inf" (Toml.parse ("f = " ++ digits200k ++ ".0")) fun v =>
+    check "200k-digit float is +inf" (match v.get? "f" |>.bind (·.asFloat?) with | some f => f.isInf && f > 0.0 | none => false)
 
 end TomlTest
 
@@ -470,10 +564,7 @@ def main : IO UInt32 := do
     TomlTest.testEmit
     TomlTest.testFrontMatter
     TomlTest.testCli
-    if TomlTest.isParserStubbed then
-      IO.println "[INFO] Toml.Parser is Layer 0 stub; skipping parser-integrated roundtrip tests until parser merges."
-    else
-      TomlTest.testParserIntegrated
+    TomlTest.testParserIntegrated
   ).run {}
   for msg in st.failures do
     IO.eprintln msg
