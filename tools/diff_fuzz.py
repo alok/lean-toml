@@ -260,6 +260,8 @@ def mutate_toml(rng: random.Random, seed: bytes) -> bytes:
     if not buf:
         return b"a = 1\n"
     for _ in range(rng.randint(1, 3)):
+        if not buf:
+            break
         op = rng.randrange(6)
         if op == 0 and len(buf) > 1:
             i = rng.randrange(len(buf))
