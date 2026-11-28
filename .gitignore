@@ -1,0 +1,21 @@
+# Build artifacts (Lean / Lake)
+.lake/
+build/
+*.olean
+
+# Fetched external test corpora (reproducible via `uv run tools/fetch_corpus.py`)
+# Note: omit trailing slash so both directories and worktree symlinks are ignored.
+test-data
+
+# Python / uv environments & caches
+tools/.venv
+tools/__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS / editor noise
+.DS_Store
+*.swp
