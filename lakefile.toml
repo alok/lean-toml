@@ -1,0 +1,24 @@
+name = "toml"
+version = "0.1.0"
+description = "Zero-dependency TOML 1.0.0 parser, serializer, and Markdown +++ front matter library for Lean 4"
+keywords = ["toml", "parser", "config", "frontmatter", "serialization"]
+license = "Apache-2.0"
+licenseFiles = ["LICENSE"]
+readmeFile = "README.md"
+reservoir = true
+defaultTargets = ["Toml"]
+testDriver = "tomlTest"
+
+[leanOptions]
+autoImplicit = false
+
+[[lean_lib]]
+name = "Toml"
+
+[[lean_exe]]
+name = "toml-cli"
+root = "Main"
+
+[[lean_exe]]
+name = "tomlTest"
+root = "Test"
